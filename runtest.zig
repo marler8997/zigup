@@ -61,7 +61,7 @@ pub fn main() !void {
         try std.fs.cwd().makeDir(appdata);
         var file = try std.fs.cwd().createFile(install_dir_setting_path, .{});
         defer file.close();
-        try file.writer().writeAll(install_dir);
+        try file.writeAll(install_dir);
     } else {
         var shared_sibling_state: SharedSiblingState = .{};
         try copyEnvDir(
@@ -85,7 +85,7 @@ pub fn main() !void {
                 std.debug.assert(std.mem.eql(u8, install_dir_parsed.cache_o, input_install_dir_parsed.cache_o));
                 var file = try std.fs.cwd().createFile(install_dir_setting_path, .{});
                 defer file.close();
-                try file.writer().writeAll(install_dir);
+                try file.writeAll(install_dir);
             },
             .bad => {
                 // the install dir must have been customized, keep it
@@ -114,26 +114,26 @@ pub fn main() !void {
         defer arena.free(fake_zig);
         var file = try std.fs.cwd().createFile(fake_zig, .{});
         defer file.close();
-        try file.writer().writeAll("a fake executable");
+        try file.writeAll("a fake executable");
     } else {
         std.log.err("unknown setup option '{s}'", .{setup_option});
         std.process.exit(0xff);
     }
 
-    var argv = std.ArrayList([]const u8).init(arena);
-    try argv.append(zigup_exe);
-    try argv.append("--appdata");
-    try argv.append(appdata);
-    try argv.append("--path-link");
-    try argv.append(path_link);
-    try argv.appendSlice(zigup_args);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, zigup_exe);
+    try argv.append(arena, "--appdata");
+    try argv.append(arena, appdata);
+    try argv.append(arena, "--path-link");
+    try argv.append(arena, path_link);
+    try argv.appendSlice(arena, zigup_args);
 
     if (true) {
-        try std.io.getStdErr().writer().writeAll("runtest exec: ");
+        try std.fs.File.stderr().deprecatedWriter().writeAll("runtest exec: ");
         for (argv.items) |arg| {
-            try std.io.getStdErr().writer().print(" {s}", .{arg});
+            try std.fs.File.stderr().deprecatedWriter().print(" {s}", .{arg});
         }
-        try std.io.getStdErr().writer().writeAll("\n");
+        try std.fs.File.stderr().deprecatedWriter().writeAll("\n");
     }
 
     var child = std.process.Child.init(argv.items, arena);
@@ -141,15 +141,15 @@ pub fn main() !void {
     if (add_path) {
         var env_map = try std.process.getEnvMap(arena);
         // make sure the directory with our path-link comes first in PATH
-        var new_path = std.ArrayList(u8).init(arena);
+        var new_path: std.ArrayList(u8) = .empty;
         if (maybe_second_bin_dir) |second_bin_dir| {
-            try new_path.appendSlice(second_bin_dir);
-            try new_path.append(std.fs.path.delimiter);
+            try new_path.appendSlice(arena, second_bin_dir);
+            try new_path.append(arena, std.fs.path.delimiter);
         }
-        try new_path.appendSlice(out_env_dir);
-        try new_path.append(std.fs.path.delimiter);
+        try new_path.appendSlice(arena, out_env_dir);
+        try new_path.append(arena, std.fs.path.delimiter);
         if (env_map.get("PATH")) |path| {
-            try new_path.appendSlice(path);
+            try new_path.appendSlice(arena, path);
         }
         try env_map.put("PATH", new_path.items);
         child.env_map = &env_map;
@@ -293,14 +293,29 @@ fn copyEnvDir(
                 var out_target_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const out_target = blk: {
                     if (std.fs.path.isAbsolute(in_target)) {
-                        if (!std.mem.startsWith(u8, in_target, in_root)) std.debug.panic(
+                        const maybe_absolute_in_root = if (std.fs.path.isAbsolute(in_root))
+                            null
+                        else
+                            try std.fs.cwd().realpathAlloc(allocator, in_root);
+                        defer if (maybe_absolute_in_root) |absolute_in_root| allocator.free(absolute_in_root);
+
+                        var matched_in_root: ?[]const u8 = null;
+                        if (std.mem.startsWith(u8, in_target, in_root)) {
+                            matched_in_root = in_root;
+                        } else if (maybe_absolute_in_root) |absolute_in_root| {
+                            if (std.mem.startsWith(u8, in_target, absolute_in_root)) {
+                                matched_in_root = absolute_in_root;
+                            }
+                        }
+
+                        const prefix = matched_in_root orelse std.debug.panic(
                             "expected symlink target to start with '{s}' but got '{s}'",
                             .{ in_root, in_target },
                         );
                         break :blk try std.fmt.bufPrint(
                             &out_target_buf,
                             "{s}{s}",
-                            .{ out_root, in_target[in_root.len..] },
+                            .{ out_root, in_target[prefix.len..] },
                         );
                     }
                     break :blk in_target;

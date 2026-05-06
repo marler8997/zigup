@@ -10,7 +10,7 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 }
 
 fn usage() noreturn {
-    std.io.getStdErr().writer().writeAll(
+    std.fs.File.stderr().deprecatedWriter().writeAll(
         "Usage: zip [-options] ZIP_FILE FILES/DIRS..\n",
     ) catch |e| @panic(@errorName(e));
     std.process.exit(1);
@@ -124,7 +124,7 @@ pub fn main() !void {
                 .filename_len = @intCast(file.path.len),
                 .extra_len = 0,
             };
-            try writeStructEndian(zip_file.writer(), hdr, .little);
+            try writeStructEndian(zip_file.deprecatedWriter(), hdr, .little);
         }
     }
 }
@@ -139,11 +139,11 @@ fn writeZip(
     file_entries: []const FileEntry,
     store: []FileStore,
 ) !void {
-    var zipper = initZipper(out_zip.writer());
+    var zipper = initZipper(out_zip.deprecatedWriter());
     for (file_entries, 0..) |file_entry, i| {
         const file_offset = zipper.counting_writer.bytes_written;
 
-        const compression: std.zip.CompressionMethod = .deflate;
+        const compression: std.zip.CompressionMethod = .store;
 
         try zipper.writeFileHeader(file_entry.path, compression);
 
@@ -152,36 +152,21 @@ fn writeZip(
 
         var crc32: u32 = undefined;
 
-        var compressed_size = file_entry.size;
+        const compressed_size = file_entry.size;
         switch (compression) {
             .store => {
                 var hash = std.hash.Crc32.init();
-                var full_rw_buf: [std.mem.page_size]u8 = undefined;
+                var full_rw_buf: [4096]u8 = undefined;
                 var remaining = file_entry.size;
                 while (remaining > 0) {
                     const buf = full_rw_buf[0..@min(remaining, full_rw_buf.len)];
-                    const read_len = try file.reader().read(buf);
+                    const read_len = try file.deprecatedReader().read(buf);
                     std.debug.assert(read_len == buf.len);
                     hash.update(buf);
                     try zipper.counting_writer.writer().writeAll(buf);
                     remaining -= buf.len;
                 }
                 crc32 = hash.final();
-            },
-            .deflate => {
-                const start_offset = zipper.counting_writer.bytes_written;
-                var br = std.io.bufferedReader(file.reader());
-                var cr = Crc32Reader(@TypeOf(br.reader())){ .underlying_reader = br.reader() };
-
-                try std.compress.flate.deflate.compress(
-                    .raw,
-                    cr.reader(),
-                    zipper.counting_writer.writer(),
-                    .{ .level = .best },
-                );
-                if (br.end != br.start) fatal("deflate compressor didn't read all data", .{});
-                compressed_size = zipper.counting_writer.bytes_written - start_offset;
-                crc32 = cr.crc32.final();
             },
             else => @panic("codebug"),
         }
@@ -250,12 +235,33 @@ pub const FileStore = struct {
 };
 
 pub fn initZipper(writer: anytype) Zipper(@TypeOf(writer)) {
-    return .{ .counting_writer = std.io.countingWriter(writer) };
+    return .{ .counting_writer = .{ .underlying_writer = writer } };
+}
+
+fn CountingWriter(comptime ChildWriter: type) type {
+    return struct {
+        underlying_writer: ChildWriter,
+        bytes_written: u64 = 0,
+
+        const Self = @This();
+        pub const Error = ChildWriter.Error;
+        pub const Writer = std.io.GenericWriter(*Self, Error, write);
+
+        fn write(self: *Self, bytes: []const u8) Error!usize {
+            const len = try self.underlying_writer.write(bytes);
+            self.bytes_written += len;
+            return len;
+        }
+
+        pub fn writer(self: *Self) Writer {
+            return .{ .context = self };
+        }
+    };
 }
 
 fn Zipper(comptime Writer: type) type {
     return struct {
-        counting_writer: std.io.CountingWriter(Writer),
+        counting_writer: CountingWriter(Writer),
         central_count: u64 = 0,
         first_central_offset: ?u64 = null,
         last_central_limit: ?u64 = null,

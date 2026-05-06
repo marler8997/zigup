@@ -7,6 +7,24 @@ const Allocator = mem.Allocator;
 
 const fixdeletetree = @import("fixdeletetree.zig");
 
+fn BoundedArray(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        buffer: [capacity]T = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        fn init(len: usize) error{Overflow}!Self {
+            if (len > capacity) return error.Overflow;
+            return .{ .len = len };
+        }
+
+        fn slice(self: anytype) if (@typeInfo(@TypeOf(self)).pointer.is_const) []const T else []T {
+            return self.buffer[0..self.len];
+        }
+    };
+}
+
 const arch = switch (builtin.cpu.arch) {
     .aarch64 => "aarch64",
     .arm => "armv7a",
@@ -71,9 +89,7 @@ fn download(allocator: Allocator, url: []const u8, writer: anytype) DownloadResu
         .{@errorName(err)},
     ) catch |e| oom(e) };
 
-    var header_buffer: [4096]u8 = undefined;
-    var request = client.open(.GET, uri, .{
-        .server_header_buffer = &header_buffer,
+    var request = client.request(.GET, uri, .{
         .keep_alive = false,
     }) catch |err| return .{ .err = std.fmt.allocPrint(
         allocator,
@@ -83,40 +99,66 @@ fn download(allocator: Allocator, url: []const u8, writer: anytype) DownloadResu
 
     defer request.deinit();
 
-    request.send() catch |err| return .{ .err = std.fmt.allocPrint(
+    request.sendBodiless() catch |err| return .{ .err = std.fmt.allocPrint(
         allocator,
         "failed to send the HTTP request with {s}",
         .{@errorName(err)},
     ) catch |e| oom(e) };
-    request.wait() catch |err| return .{ .err = std.fmt.allocPrint(
+
+    var redirect_buffer: [4096]u8 = undefined;
+    var response = request.receiveHead(&redirect_buffer) catch |err| return .{ .err = std.fmt.allocPrint(
         allocator,
         "failed to read the HTTP response headers with {s}",
         .{@errorName(err)},
     ) catch |e| oom(e) };
 
-    if (request.response.status != .ok) return .{ .err = std.fmt.allocPrint(
+    if (response.head.status != .ok) return .{ .err = std.fmt.allocPrint(
         allocator,
         "the HTTP server replied with unsuccessful response '{d} {s}'",
-        .{ @intFromEnum(request.response.status), request.response.status.phrase() orelse "" },
+        .{ @intFromEnum(response.head.status), response.head.status.phrase() orelse "" },
     ) catch |e| oom(e) };
 
-    // TODO: we take advantage of request.response.content_length
+    // TODO: we take advantage of response.head.content_length
 
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const len = request.reader().read(&buf) catch |err| return .{ .err = std.fmt.allocPrint(
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    var decompress_storage: ?[]u8 = null;
+    defer if (decompress_storage) |buffer| allocator.free(buffer);
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => blk: {
+            const buffer = allocator.alloc(u8, std.compress.zstd.default_window_len) catch |e| oom(e);
+            decompress_storage = buffer;
+            break :blk buffer;
+        },
+        .deflate, .gzip => blk: {
+            const buffer = allocator.alloc(u8, std.compress.flate.max_window_len) catch |e| oom(e);
+            decompress_storage = buffer;
+            break :blk buffer;
+        },
+        .compress => return .{ .err = std.fmt.allocPrint(
             allocator,
-            "failed to read the HTTP response body with {s}'",
-            .{@errorName(err)},
-        ) catch |e| oom(e) };
-        if (len == 0)
-            return .ok;
-        writer.writeAll(buf[0..len]) catch |err| return .{ .err = std.fmt.allocPrint(
-            allocator,
-            "failed to write the HTTP response body with {s}'",
-            .{@errorName(err)},
-        ) catch |e| oom(e) };
-    }
+            "unsupported HTTP compression method '{s}'",
+            .{@tagName(response.head.content_encoding)},
+        ) catch |e| oom(e) },
+    };
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    var writer_adapter_buffer: [4096]u8 = undefined;
+    var writer_adapter = writer.adaptToNewApi(&writer_adapter_buffer);
+    _ = reader.streamRemaining(&writer_adapter.new_interface) catch |err| return .{ .err = std.fmt.allocPrint(
+        allocator,
+        "failed to read the HTTP response body with {s}'",
+        .{switch (err) {
+            error.ReadFailed => if (response.bodyErr()) |body_err| @errorName(body_err) else @errorName(err),
+            error.WriteFailed => if (writer_adapter.err) |write_err| @errorName(write_err) else @errorName(err),
+        }},
+    ) catch |e| oom(e) };
+    writer_adapter.new_interface.flush() catch |err| return .{ .err = std.fmt.allocPrint(
+        allocator,
+        "failed to write the HTTP response body with {s}'",
+        .{if (writer_adapter.err) |write_err| @errorName(write_err) else @errorName(err)},
+    ) catch |e| oom(e) };
+    return .ok;
 }
 
 const DownloadStringResult = union(enum) {
@@ -125,9 +167,9 @@ const DownloadStringResult = union(enum) {
 };
 fn downloadToString(allocator: Allocator, url: []const u8) DownloadStringResult {
     var response_array_list = ArrayList(u8).initCapacity(allocator, 50 * 1024) catch |e| oom(e); // 50 KB (modify if response is expected to be bigger)
-    defer response_array_list.deinit();
-    switch (download(allocator, url, response_array_list.writer())) {
-        .ok => return .{ .ok = response_array_list.toOwnedSlice() catch |e| oom(e) },
+    defer response_array_list.deinit(allocator);
+    switch (download(allocator, url, response_array_list.writer(allocator))) {
+        .ok => return .{ .ok = response_array_list.toOwnedSlice(allocator) catch |e| oom(e) },
         .err => |e| return .{ .err = e },
     }
 }
@@ -217,7 +259,7 @@ fn saveInstallDir(allocator: Allocator, maybe_dir: ?[]const u8) !void {
         {
             const file = try std.fs.cwd().createFile(setting_path, .{});
             defer file.close();
-            try file.writer().writeAll(d);
+            try file.writeAll(d);
         }
 
         // sanity check, read it back
@@ -310,7 +352,7 @@ fn help(allocator: Allocator) !void {
         break :blk "unavailable";
     };
 
-    try std.io.getStdErr().writer().print(
+    try std.fs.File.stderr().deprecatedWriter().print(
         \\Download and manage zig compilers.
         \\
         \\Common Usage:
@@ -422,6 +464,14 @@ pub fn main2() !u8 {
         try help(allocator);
         return 1;
     }
+    if (std.mem.eql(u8, "help", args[0])) {
+        if (args.len != 1) {
+            std.log.err("help does not accept any cmdline arguments", .{});
+            return 1;
+        }
+        try help(allocator);
+        return 0;
+    }
     if (std.mem.eql(u8, "get-install-dir", args[0])) {
         if (args.len != 1) {
             std.log.err("get-install-dir does not accept any cmdline arguments", .{});
@@ -431,8 +481,8 @@ pub fn main2() !u8 {
             error.AlreadyReported => return 1,
             else => |e| return e,
         };
-        try std.io.getStdOut().writer().writeAll(install_dir);
-        try std.io.getStdOut().writer().writeAll("\n");
+        try std.fs.File.stdout().deprecatedWriter().writeAll(install_dir);
+        try std.fs.File.stdout().deprecatedWriter().writeAll("\n");
         return 0;
     }
     if (std.mem.eql(u8, "set-install-dir", args[0])) {
@@ -461,7 +511,7 @@ pub fn main2() !u8 {
         }
         var download_index = try fetchDownloadIndex(allocator, index_url);
         defer download_index.deinit(allocator);
-        try std.io.getStdOut().writeAll(download_index.text);
+        try std.fs.File.stdout().writeAll(download_index.text);
         return 0;
     }
     if (std.mem.eql(u8, "fetch", args[0])) {
@@ -564,9 +614,9 @@ pub fn runCompiler(allocator: Allocator, args: []const []const u8) !u8 {
         return 1;
     }
 
-    var argv = std.ArrayList([]const u8).init(allocator);
-    try argv.append(try std.fs.path.join(allocator, &.{ compiler_dir, "files", comptime "zig" ++ builtin.target.exeFileExt() }));
-    try argv.appendSlice(args[1..]);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(allocator, try std.fs.path.join(allocator, &.{ compiler_dir, "files", comptime "zig" ++ builtin.target.exeFileExt() }));
+    try argv.appendSlice(allocator, args[1..]);
 
     // TODO: use "execve" if on linux
     var proc = std.process.Child.init(argv.items, allocator);
@@ -622,7 +672,7 @@ fn fetchCompiler(
         if (builtin.os.tag == .windows) {
             var file = try std.fs.createFileAbsolute(master_symlink, .{});
             defer file.close();
-            try file.writer().writeAll(version_url.version);
+            try file.writeAll(version_url.version);
         } else {
             _ = try loggyUpdateSymlink(version_url.version, master_symlink, .{ .is_directory = true });
         }
@@ -723,6 +773,7 @@ pub fn loggyUpdateSymlink(target_path: []const u8, sym_link_path: []const u8, fl
 fn existsAbsolute(absolutePath: []const u8) !bool {
     std.fs.cwd().access(absolutePath, .{}) catch |e| switch (e) {
         error.FileNotFound => return false,
+        error.AccessDenied => return e,
         error.PermissionDenied => return e,
         error.InputOutput => return e,
         error.SystemResources => return e,
@@ -748,7 +799,7 @@ fn listCompilers(allocator: Allocator) !void {
     };
     defer install_dir.close();
 
-    const stdout = std.io.getStdOut().writer();
+    const stdout = std.fs.File.stdout().deprecatedWriter();
     {
         var it = install_dir.iterate();
         while (try it.next()) |entry| {
@@ -892,7 +943,7 @@ fn getMasterDir(allocator: Allocator, install_dir: *std.fs.Dir) !?[]const u8 {
 fn printDefaultCompiler(allocator: Allocator) !void {
     const default_compiler_opt = try getDefaultCompiler(allocator);
     defer if (default_compiler_opt) |default_compiler| allocator.free(default_compiler);
-    const stdout = std.io.getStdOut().writer();
+    const stdout = std.fs.File.stdout().deprecatedWriter();
     if (default_compiler_opt) |default_compiler| {
         try stdout.print("{s}\n", .{default_compiler});
     } else {
@@ -1108,7 +1159,7 @@ const win32 = struct {
     pub extern "kernel32" fn GetFileInformationByHandle(
         hFile: ?@import("std").os.windows.HANDLE,
         lpFileInformation: ?*BY_HANDLE_FILE_INFORMATION,
-    ) callconv(@import("std").os.windows.WINAPI) BOOL;
+    ) callconv(.winapi) BOOL;
 };
 
 const win32exelink = struct {
@@ -1141,9 +1192,9 @@ fn createExeLink(link_target: []const u8, path_link: []const u8) !void {
         else => |e| return e,
     };
     defer file.close();
-    try file.writer().writeAll(win32exelink.content[0..win32exelink.exe_offset]);
-    try file.writer().writeAll(link_target);
-    try file.writer().writeAll(win32exelink.content[win32exelink.exe_offset + link_target.len ..]);
+    try file.writeAll(win32exelink.content[0..win32exelink.exe_offset]);
+    try file.writeAll(link_target);
+    try file.writeAll(win32exelink.content[win32exelink.exe_offset + link_target.len ..]);
 }
 
 const Release = struct {
@@ -1168,12 +1219,12 @@ const SemanticVersion = struct {
     major: usize,
     minor: usize,
     patch: usize,
-    pre: ?std.BoundedArray(u8, max_pre),
-    build: ?std.BoundedArray(u8, max_build),
+    pre: ?BoundedArray(u8, max_pre),
+    build: ?BoundedArray(u8, max_build),
 
-    pub fn array(self: *const SemanticVersion) std.BoundedArray(u8, max_string) {
-        var result: std.BoundedArray(u8, max_string) = undefined;
-        const roundtrip = std.fmt.bufPrint(&result.buffer, "{}", .{self}) catch unreachable;
+    pub fn array(self: *const SemanticVersion) BoundedArray(u8, max_string) {
+        var result: BoundedArray(u8, max_string) = undefined;
+        const roundtrip = std.fmt.bufPrint(&result.buffer, "{f}", .{self}) catch unreachable;
         result.len = roundtrip.len;
         return result;
     }
@@ -1188,10 +1239,10 @@ const SemanticVersion = struct {
             .major = parsed.major,
             .minor = parsed.minor,
             .patch = parsed.patch,
-            .pre = if (parsed.pre) |pre| std.BoundedArray(u8, max_pre).init(pre.len) catch |e| switch (e) {
+            .pre = if (parsed.pre) |pre| BoundedArray(u8, max_pre).init(pre.len) catch |e| switch (e) {
                 error.Overflow => std.debug.panic("semantic version pre '{s}' is too long (max is {})", .{ pre, max_pre }),
             } else null,
-            .build = if (parsed.build) |build| std.BoundedArray(u8, max_build).init(build.len) catch |e| switch (e) {
+            .build = if (parsed.build) |build| BoundedArray(u8, max_build).init(build.len) catch |e| switch (e) {
                 error.Overflow => std.debug.panic("semantic version build '{s}' is too long (max is {})", .{ build, max_build }),
             } else null,
         };
@@ -1218,13 +1269,8 @@ const SemanticVersion = struct {
             .build = if (self.build) |*build| build.slice() else null,
         };
     }
-    pub fn format(
-        self: SemanticVersion,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        try self.ref().format(fmt, options, writer);
+    pub fn format(self: SemanticVersion, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try self.ref().format(writer);
     }
 };
 
@@ -1277,7 +1323,7 @@ fn installCompiler(allocator: Allocator, compiler_dir: []const u8, url: []const 
             // note: important to close the file before we handle errors below
             //       since it will delete the parent directory of this file
             defer file.close();
-            break :blk download(allocator, url, file.writer());
+            break :blk download(allocator, url, file.deprecatedWriter());
         }) {
             .ok => {},
             .err => |err| {
@@ -1304,7 +1350,9 @@ fn installCompiler(allocator: Allocator, compiler_dir: []const u8, url: []const 
                     var timer = try std.time.Timer.start();
                     var archive_file = try std.fs.openFileAbsolute(archive_absolute, .{});
                     defer archive_file.close();
-                    try std.zip.extract(installing_dir_opened, archive_file.seekableStream(), .{});
+                    var archive_reader_buffer: [4096]u8 = undefined;
+                    var archive_reader = archive_file.reader(&archive_reader_buffer);
+                    try std.zip.extract(installing_dir_opened, &archive_reader, .{});
                     const time = timer.read();
                     loginfo("extracted archive in {d:.2} s", .{@as(f32, @floatFromInt(time)) / @as(f32, @floatFromInt(std.time.ns_per_s))});
                 }
